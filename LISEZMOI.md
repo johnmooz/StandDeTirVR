@@ -12,9 +12,35 @@ Application Android native (OpenXR + OpenGL ES 3, en C++), compatible Quest 2, Q
 | Recharger (6 balles) | Gâchette de poignée (majeur) **ou** pointer le canon vers le sol |
 | Allumer / éteindre le laser | Bouton A (main droite) ou X (main gauche) |
 | Recommencer une partie | Tirer sur la cible rouge **REJOUER** à droite |
+| Ouvrir le menu | Bouton B (main droite) ou Y (main gauche) |
 
 Le chrono démarre au premier tir. Plus une bouteille est loin, plus elle rapporte (20 points à 5 m, 100 points à 45 m).
 À la fin, un bonus récompense le temps et la précision. Le record est gardé dans le casque.
+
+## Le menu (au lancement, ou bouton B / Y)
+
+Vise un bouton avec le laser et appuie sur la gâchette.
+- **Nom au hasard** : te donne un nom de cow-boy (ex. « DOC WYATT »).
+- **Changer le nom** : un clavier apparaît, tape ton nom au laser puis **OK**. Il est gardé dans le casque.
+- **Jouer seul**, **Créer un duel**, **Rejoindre un duel**.
+
+## Jouer à deux (duel)
+
+Pas d'abonnement ni de compte : les deux casques passent par un serveur de messages public et gratuit (MQTT).
+Il faut juste que chaque casque soit connecté à internet (Wi-Fi). Vous pouvez être chacun chez vous.
+
+1. Le premier joueur choisit **Créer un duel** : un **code à 6 chiffres** s'affiche.
+2. Il le communique à l'autre (téléphone, SMS…).
+3. Le second choisit **Rejoindre un duel**, tape le code sur le pavé, puis **OK**.
+4. Quand le nom de l'adversaire apparaît, le premier joueur appuie sur **Commencer**.
+
+Vous êtes côte à côte dans le même stand : tu vois l'autre joueur (chapeau, revolver, son nom au-dessus de la tête)
+et ses tirs. Les 16 bouteilles sont partagées : celui qui casse une bouteille en premier marque les points.
+Quand toutes les bouteilles sont cassées, le tableau annonce le gagnant. Tirer sur **REJOUER** lance une revanche.
+
+> Le serveur public est gratuit mais sans garantie : s'il ne répond pas, le jeu essaie automatiquement
+> deux autres serveurs (broker.hivemq.com, broker.emqx.io, test.mosquitto.org).
+> Les messages échangés ne contiennent que les positions, les tirs et les noms.
 
 ---
 

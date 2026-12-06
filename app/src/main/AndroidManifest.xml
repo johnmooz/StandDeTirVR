@@ -7,6 +7,8 @@
     <uses-feature android:name="android.hardware.vr.headtracking" android:required="true" android:version="1" />
 
     <!-- Accès au runtime OpenXR du Quest -->
+    <!-- Duel : connexion internet vers le serveur de messages gratuit -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="org.khronos.openxr.permission.OPENXR" />
     <uses-permission android:name="org.khronos.openxr.permission.OPENXR_SYSTEM" />
     <queries>

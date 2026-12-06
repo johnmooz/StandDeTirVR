@@ -26,6 +26,7 @@
 #include "maths.h"
 #include "geom.h"
 #include "audio.h"
+#include "net.h"
 
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "StandDeTir", __VA_ARGS__)
 #define XRCHK(x) do { XrResult r_ = (x); if (XR_FAILED(r_)) LOG("Echec %s : %d", #x, (int)r_); } while (0)
@@ -154,7 +155,7 @@ static const V3 REPLAY_POS = {2.3f, 0, -3.2f};
 struct Game {
     // rendu
     Prog prog;
-    Mesh world, sky, bottle, stub, gun, drum, ball, hud, shards, fxSoft, fxAdd, pops, lines;
+    Mesh world, sky, bottle, stub, gun, drum, ball, hud, shards, fxSoft, fxAdd, pops, lines, ui, avHead, avBody;
     MB neckSrc, shardSrc;
     bool gammaOut = false;
     C4 fog = hexc(0xf0b07c);
@@ -173,8 +174,7 @@ struct Game {
     int ammo = MAG, shots = 0, hitsN = 0, score = 0, bonus = 0, total = 0, best = 0;
     double startT = 0, endT = 0, now = 0;
     bool finished = false, reloading = false, laserOn = true, hudDirty = true;
-    float reloadT = 0, recoil = 0, drumAng = 0, drumTarget = 0, flashT = 0, tracerT = 0, lastHud = 0;
-    V3 tracerA, tracerB;
+    float reloadT = 0, recoil = 0, drumAng = 0, drumTarget = 0, flashT = 0, lastHud = 0;
 
     // mains
     int gunHand = 1;
@@ -187,8 +187,36 @@ struct Game {
 
     // sortie
     Mixer audio;
-    std::string savePath;
+    std::string savePath, namePath;
     std::vector<float> hapticReq[2];  // demandes de vibration : amplitude, durée(ms)
+    bool prevMenu[2] = {false, false};
+
+    // menu (pointé au laser)
+    enum Screen { SCR_MAIN, SCR_WAIT, SCR_KEYPAD, SCR_KEYBOARD };
+    struct Btn { float x, y, w, h; std::string label; int id; bool on; };
+    enum { B_SOLO = 1, B_CREATE, B_JOIN, B_RANDOM, B_EDIT, B_RESUME, B_QUIT, B_START, B_CANCEL, B_DEL, B_OK, B_BACK, B_SPACE,
+           B_DIGIT = 100, B_LETTER = 200 };
+    bool menuOpen = true, everPlayed = false;
+    Screen screen = SCR_MAIN;
+    std::vector<Btn> btns;
+    int hover = 0;
+    std::string myName, nameEntry, codeEntry, menuMsg;
+    V3 worldOff;  // décalage du joueur dans le stand (duel : un à gauche, un à droite)
+
+    // duel
+    Net net;
+    bool multi = false, isHost = false, peerKnown = false, started = false, stateDirty = false;
+    std::string myId, peerId, peerName, code;
+    int round = 0;
+    int sc[2] = {0, 0}, hi[2] = {0, 0};  // 0 = hôte, 1 = invité
+    double peerLast = 0, lastHello = 0, lastPose = 0, lastState = 0;
+    V3 pHead, pGun, pHeadT, pGunT;
+    Q pHeadQ, pGunQ, pHeadQT, pGunQT;
+    bool pGunValid = false, pPoseKnown = false;
+    struct Tracer { V3 a, b; float t; };
+    std::vector<Tracer> tracers;
+    float peerFlashT = 0;
+    std::mt19937 nrng{(unsigned)std::chrono::steady_clock::now().time_since_epoch().count()};
 
     // -------------------------------------------------------------
     void solidBox(MB& w, V3 c, V3 s, float ry, C4 col, int tag = 0) {
@@ -416,28 +444,61 @@ struct Game {
         gun.upload(g, false);
         MB d; addCyl(d, RX(PI / 2), .02f, .02f, .042f, 6, light); drum.upload(d, false);
         MB bl; addSphere(bl, I4(), .028f, 10, 6, hexc(0x5a3a22)); ball.upload(bl, false);
+        // avatar de l'autre joueur (tête regardant vers -Z)
+        MB ah;
+        addSphere(ah, S3(.09f, .11f, .1f), 1, 12, 8, hexc(0xd9a37a));
+        addSphere(ah, T(-.032f, .015f, -.088f), .012f, 6, 4, hexc(0x1a1008));
+        addSphere(ah, T(.032f, .015f, -.088f), .012f, 6, 4, hexc(0x1a1008));
+        addBox(ah, T(0, -.045f, -.07f), v3(.05f, .012f, .02f), hexc(0x6a2a1a));
+        addCyl(ah, T(0, .075f, 0), .19f, .19f, .015f, 16, hexc(0x5a3a22));
+        addCyl(ah, T(0, .13f, 0), .085f, .1f, .11f, 12, hexc(0x4a2e1a));
+        addCyl(ah, T(0, .09f, 0), .102f, .102f, .02f, 12, hexc(0x2a1608), false);
+        addCyl(ah, T(0, -.13f, 0), .045f, .05f, .08f, 8, hexc(0xc89068));
+        avHead.upload(ah, false);
+        MB ab;
+        addBox(ab, T(0, 0, 0), v3(.34f, .5f, .19f), c4(1, 1, 1));
+        addBox(ab, T(0, -.42f, 0), v3(.34f, .34f, .19f), hexc(0x4a5a7a));
+        avBody.upload(ab, false);
     }
 
     // -------------------------------------------------------------
     //  Tableau des scores
     // -------------------------------------------------------------
     double elapsed() const { return finished ? endT - startT : (startT > 0 ? now - startT : 0); }
+    std::string hostName() const { return isHost ? myName : (peerKnown ? peerName : std::string("?")); }
+    std::string guestName() const { return isHost ? (peerKnown ? peerName : std::string("...")) : myName; }
+    int me() const { return isHost ? 0 : 1; }
     void buildHud() {
         MB h;
         M4 B = T(HUD_POS) * RY(hudRy) * T(0, 1.75f, .004f);
         C4 gold = hexc(0xffd27a), cream = hexc(0xf3e3c7), white = c4(1, 1, 1);
-        addText(h, B, "STAND DE TIR", .017f, gold, 1, 0, .5f);
         char buf[64];
-        const char* labels[5] = {"SCORE", "BOUTEILLES", "PR^CISION", "TEMPS", "RECORD"};
-        std::string vals[5];
-        vals[0] = std::to_string(finished ? total : score);
-        snprintf(buf, sizeof buf, "%d/%d", hitsN, (int)bottles.size()); vals[1] = buf;
-        if (shots) { snprintf(buf, sizeof buf, "%d%%", (int)std::lround(100.0 * hitsN / shots)); vals[2] = buf; } else vals[2] = "-";
+        const int N = 5;
+        std::string labels[N], vals[N];
+        C4 lc[N] = {cream, cream, cream, cream, cream};
+        int bottlesLeft = 0;
+        for (const Bottle& b : bottles) bottlesLeft += b.alive ? 0 : 1;
+        if (!multi) {
+            addText(h, B, "STAND DE TIR", .017f, gold, 1, 0, .5f);
+            labels[0] = "SCORE"; vals[0] = std::to_string(finished ? total : score);
+            labels[1] = "BOUTEILLES"; snprintf(buf, sizeof buf, "%d/%d", hitsN, (int)bottles.size()); vals[1] = buf;
+            labels[2] = "PR^CISION";
+            labels[3] = "TEMPS";
+            labels[4] = "RECORD"; vals[4] = best ? std::to_string(best) : "-";
+        } else {
+            addText(h, B, "DUEL", .017f, gold, 1, 0, .5f);
+            labels[0] = hostName(); vals[0] = std::to_string(sc[0]);
+            labels[1] = guestName(); vals[1] = std::to_string(sc[1]);
+            lc[me()] = gold;
+            labels[2] = "PR^CISION";
+            labels[3] = "TEMPS";
+            labels[4] = "BOUTEILLES"; snprintf(buf, sizeof buf, "%d/%d", bottlesLeft, (int)bottles.size()); vals[4] = buf;
+        }
+        if (shots) { snprintf(buf, sizeof buf, "%d%%", (int)std::lround(100.0 * std::min(shots, multi ? hi[me()] : hitsN) / shots)); vals[2] = buf; } else vals[2] = "-";
         snprintf(buf, sizeof buf, "%.1f S", elapsed()); vals[3] = buf;
-        vals[4] = best ? std::to_string(best) : "-";
-        for (int i = 0; i < 5; i++) {
+        for (int i = 0; i < N; i++) {
             float y = .3f - i * .11f;
-            addText(h, B, labels[i], .011f, cream, 0, -.66f, y);
+            addText(h, B, labels[i].c_str(), .011f, lc[i], 0, -.66f, y);
             addText(h, B, vals[i].c_str(), .012f, white, 2, .66f, y);
         }
         addText(h, B, "BARILLET", .011f, cream, 0, -.66f, -.27f);
@@ -446,15 +507,19 @@ struct Game {
             C4 c = (i < ammo && !reloading) ? hexc(0xe2b043) : hexc(0x2a1a0c);
             addRect(h, B, x - .02f, -.29f, .04f, .04f, c);
         }
-        const char* m1 = "";
-        const char* m2 = "";
-        std::string tmp;
-        if (finished) { tmp = "TERMIN^ ! BONUS +" + std::to_string(bonus); m1 = tmp.c_str(); m2 = "TIRE SUR LA CIBLE REJOUER"; }
+        std::string m1, m2;
+        if (multi && finished) {
+            if (sc[0] == sc[1]) m1 = "^GALIT^ !";
+            else m1 = "GAGNANT : " + (sc[0] > sc[1] ? hostName() : guestName());
+            m2 = "TIRE SUR LA CIBLE REJOUER";
+        } else if (multi && !peerKnown) { m1 = "AUTRE JOUEUR ABSENT"; m2 = "CODE " + code; }
+        else if (finished) { m1 = "TERMIN^ ! BONUS +" + std::to_string(bonus); m2 = "TIRE SUR LA CIBLE REJOUER"; }
         else if (reloading) m1 = "RECHARGEMENT...";
         else if (ammo == 0) { m1 = "BARILLET VIDE !"; m2 = "POIGN^E OU CANON VERS LE SOL"; }
-        else if (startT == 0) { m1 = "TIRE SUR UNE BOUTEILLE"; m2 = "POUR LANCER LE CHRONO"; }
-        addText(h, B, m1, .0105f, gold, 1, 0, -.42f);
-        addText(h, B, m2, .0078f, cream, 1, 0, -.53f);
+        else if (!multi && startT == 0) { m1 = "TIRE SUR UNE BOUTEILLE"; m2 = "POUR LANCER LE CHRONO"; }
+        else m2 = "BOUTON B OU Y : MENU";
+        addText(h, B, m1.c_str(), .0105f, gold, 1, 0, -.42f);
+        addText(h, B, m2.c_str(), .0078f, cream, 1, 0, -.53f);
         hud.upload(h, true);
         hudDirty = false;
     }
@@ -527,29 +592,66 @@ struct Game {
         if (reloading || !handValid[gunHand]) return;
         if (ammo <= 0) { audio.play(audio.clickLow, 1, panOf(muzzle())); haptic(.2f, 20); hudDirty = true; return; }
         ammo--;
-        if (!finished) { shots++; if (startT == 0) startT = now; }
+        if (!finished) { shots++; if (startT == 0 && !multi) startT = now; }
         drumTarget += PI / 3; recoil = 1; flashT = .05f;
         V3 o = muzzle(), d = aimDir();
         audio.play(audio.shot, 1, panOf(o) * .5f);
         haptic(1, 80);
         float t; int idx;
         int kind = cast(o, d, 250, t, idx);
-        tracerA = o; tracerB = o + d * t; tracerT = .06f;
+        V3 end = o + d * t;
+        tracers.push_back({o, end, .06f});
         puff(o, c4(.6f, .6f, .6f), 3, .04f, .25f, false);
-        if (kind == 2) breakBottle(idx, d);
-        else if (kind == 3) { puff(tracerB, c4(1, 1, 1), 6, .08f, 1, false); resetGame(); return; }
-        else if (kind == 1) {
-            puff(tracerB, hexc(0xc89a66), 6, .08f + t * .006f, .8f, false);
-            if (R01() < .35f) audio.play(audio.ricochet, 1 / (1 + t / 15), panOf(tracerB), t / 343.f);
+        if (multi) {
+            char m[160];
+            snprintf(m, sizeof m, "S|%s|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f", myId.c_str(), o.x, o.y, o.z, end.x, end.y, end.z);
+            net.send(m);
+        }
+        if (kind == 2) hitBottle(idx, d);
+        else if (kind == 3) {
+            puff(end, c4(1, 1, 1), 6, .08f, 1, false);
+            if (!multi) resetGame();
+            else if (isHost) startRound();
+            else net.send("R|" + myId);
+            return;
+        } else if (kind == 1) {
+            puff(end, hexc(0xc89a66), 6, .08f + t * .006f, .8f, false);
+            if (R01() < .35f) audio.play(audio.ricochet, 1 / (1 + t / 15), panOf(end), t / 343.f);
         }
         hudDirty = true;
     }
 
-    void breakBottle(int i, V3 dir) {
+    int points(int i) const { return 10 + (int)std::lround(bottles[i].dist * 2); }
+
+    // Le joueur local touche une bouteille
+    void hitBottle(int i, V3 dir) {
+        spawnBreak(i, dir);
+        int pts = points(i);
+        V3 pos = bottles[i].p + v3(0, .15f, 0);
+        if (!multi) {
+            if (finished) return;
+            hitsN++; score += pts;
+            popups.push_back({pos, "+" + std::to_string(pts), 0, .25f + bottles[i].dist * .035f});
+            bool all = true;
+            for (const Bottle& x : bottles) if (x.alive) all = false;
+            if (all) finish();
+            return;
+        }
+        if (finished) return;
+        popups.push_back({pos, "+" + std::to_string(pts), 0, .25f + bottles[i].dist * .035f});
+        if (isHost) { sc[0] += pts; hi[0]++; checkDuelEnd(); stateDirty = true; }
+        else {
+            char m[120];
+            snprintf(m, sizeof m, "B|%s|%d|%.3f|%.3f|%.3f|%d", myId.c_str(), i, dir.x, dir.y, dir.z, round);
+            net.send(m);
+        }
+    }
+
+    // Effets visuels et sonores d'une bouteille qui éclate
+    void spawnBreak(int i, V3 dir) {
         Bottle& b = bottles[i];
+        if (!b.alive) return;
         b.alive = false;
-        int pts = 10 + (int)std::lround(b.dist * 2);
-        if (!finished) { hitsN++; score += pts; }
         for (int k = 0; k < 28; k++) {
             float a = R01() * 2 * PI, r = R01() * .035f;
             Shard s;
@@ -571,12 +673,7 @@ struct Game {
         puff(pos, c4(1, 1, 1), 8, .05f + b.dist * .003f, 2.2f, true);
         audio.play(audio.glass[(int)(R01() * 2.999f)], 1 / (1 + b.dist / 7), panOf(pos), b.dist / 343.f);
         haptic(.5f, 40);
-        if (!finished) {
-            popups.push_back({pos, "+" + std::to_string(pts), 0, .25f + b.dist * .035f});
-            bool all = true;
-            for (const Bottle& x : bottles) if (x.alive) all = false;
-            if (all) finish();
-        }
+        hudDirty = true;
     }
 
     void finish() {
@@ -593,6 +690,7 @@ struct Game {
         shardList.clear();
         ammo = MAG; shots = hitsN = score = bonus = total = 0; startT = endT = 0;
         finished = false; reloading = false;
+        sc[0] = sc[1] = hi[0] = hi[1] = 0;
         audio.play(audio.reload, 1, 0);
         hudDirty = true;
     }
@@ -606,35 +704,391 @@ struct Game {
     void loadBest() {
         FILE* f = fopen(savePath.c_str(), "r");
         if (f) { if (fscanf(f, "%d", &best) != 1) best = 0; fclose(f); }
+        f = fopen(namePath.c_str(), "r");
+        char buf[64] = {0};
+        if (f) { if (fgets(buf, sizeof buf, f)) { myName = buf; while (!myName.empty() && (myName.back() == '\n' || myName.back() == '\r')) myName.pop_back(); } fclose(f); }
+        if (myName.empty()) { myName = randomName(); saveName(); }
     }
     void saveBest() {
         FILE* f = fopen(savePath.c_str(), "w");
         if (f) { fprintf(f, "%d\n", best); fclose(f); }
     }
+    void saveName() {
+        FILE* f = fopen(namePath.c_str(), "w");
+        if (f) { fprintf(f, "%s\n", myName.c_str()); fclose(f); }
+    }
+    std::string randomName() {
+        static const char* A[] = {"JESSE", "CALAMITY", "BUFFALO", "DOC", "WILD", "BLACK", "BIG", "SILVER",
+                                  "DUSTY", "RUSTY", "JOHNNY", "SNAKE", "RED", "SHERIFF", "KID", "PECOS"};
+        static const char* Bn[] = {"BILL", "JANE", "JOE", "HANK", "JACK", "SAM", "BART", "COLE",
+                                   "WYATT", "ROSE", "DAISY", "CODY", "JIM", "MAGGIE", "NED", "TEX"};
+        std::uniform_int_distribution<int> d(0, 15);
+        std::string n;
+        do { n = std::string(A[d(nrng)]) + " " + Bn[d(nrng)]; } while (n.size() > 14);
+        return n;
+    }
+
+    // -------------------------------------------------------------
+    //  Duel : réseau
+    // -------------------------------------------------------------
+    void startNet(bool host, const std::string& c) {
+        multi = true; isHost = host; code = c;
+        peerKnown = false; pPoseKnown = false; started = false; round = 0;
+        char id[16];
+        snprintf(id, sizeof id, "%08x", (unsigned)nrng());
+        myId = id;
+        net.start("standdetirvr/v1/" + code, "sdt-" + myId);
+        worldOff = v3(host ? -.7f : .7f, 0, 0);
+        resetGame();
+        lastHello = -10;
+        hudDirty = true;
+    }
+    void leaveNet() {
+        if (multi) net.send("Q|" + myId);
+        net.stop();
+        multi = false; peerKnown = false; started = false;
+        worldOff = v3(0, 0, 0);
+        resetGame();
+    }
+    void startRound() {  // hôte
+        round++;
+        started = true;
+        resetGame();
+        startT = now;
+        menuOpen = false; everPlayed = true;
+        stateDirty = true;
+        sendState();
+    }
+    void checkDuelEnd() {  // hôte
+        for (const Bottle& b : bottles) if (b.alive) return;
+        finished = true; endT = now;
+        audio.play(audio.win, 1, 0);
+        hudDirty = true;
+    }
+    void sendState() {
+        std::string alive;
+        for (const Bottle& b : bottles) alive += b.alive ? '1' : '0';
+        char m[200];
+        snprintf(m, sizeof m, "T|%s|%d|%d|%d|%s|%d|%d|%d|%d", myId.c_str(), round, started ? 1 : 0, finished ? 1 : 0,
+                 alive.c_str(), sc[0], sc[1], hi[0], hi[1]);
+        net.send(m);
+        lastState = now;
+        stateDirty = false;
+    }
+    static std::vector<std::string> split(const std::string& s) {
+        std::vector<std::string> f;
+        size_t a = 0;
+        for (;;) {
+            size_t b = s.find('|', a);
+            f.push_back(s.substr(a, b == std::string::npos ? std::string::npos : b - a));
+            if (b == std::string::npos) break;
+            a = b + 1;
+        }
+        return f;
+    }
+    static float F(const std::vector<std::string>& f, size_t i) { return i < f.size() ? (float)atof(f[i].c_str()) : 0.f; }
+    static int Iv(const std::vector<std::string>& f, size_t i) { return i < f.size() ? atoi(f[i].c_str()) : 0; }
+
+    void handle(const std::string& msg) {
+        std::vector<std::string> f = split(msg);
+        if (f.size() < 2 || f[1] == myId || f[0].empty()) return;
+        char t = f[0][0];
+        if (t == 'H') {
+            if (f.size() < 4) return;
+            bool okRole = (isHost && f[3] == "g") || (!isHost && f[3] == "h");
+            if (!okRole) return;
+            if (peerKnown && f[1] != peerId) return;
+            if (!peerKnown) {
+                peerKnown = true; peerId = f[1];
+                audio.play(audio.win, .6f, 0);
+                if (isHost) stateDirty = true;
+                lastHello = -10;
+            }
+            peerName = f[2].substr(0, 14);
+            peerLast = now;
+            hudDirty = true;
+            return;
+        }
+        if (!peerKnown || f[1] != peerId) return;
+        peerLast = now;
+        if (t == 'P' && f.size() >= 17) {
+            pHeadT = v3(F(f, 2), F(f, 3), F(f, 4));
+            pHeadQT.x = F(f, 5); pHeadQT.y = F(f, 6); pHeadQT.z = F(f, 7); pHeadQT.w = F(f, 8);
+            pGunValid = Iv(f, 9) != 0;
+            pGunT = v3(F(f, 10), F(f, 11), F(f, 12));
+            pGunQT.x = F(f, 13); pGunQT.y = F(f, 14); pGunQT.z = F(f, 15); pGunQT.w = F(f, 16);
+            if (!pPoseKnown) { pHead = pHeadT; pHeadQ = pHeadQT; pGun = pGunT; pGunQ = pGunQT; pPoseKnown = true; }
+        } else if (t == 'S' && f.size() >= 8) {
+            V3 a = v3(F(f, 2), F(f, 3), F(f, 4)), b = v3(F(f, 5), F(f, 6), F(f, 7));
+            tracers.push_back({a, b, .06f});
+            peerFlashT = .05f;
+            float d = len(a - headP);
+            audio.play(audio.shot, 1 / (1 + d / 3), panOf(a), d / 343.f);
+            puff(a, c4(.6f, .6f, .6f), 3, .04f, .25f, false);
+        } else if (t == 'B' && isHost && f.size() >= 7) {
+            int i = Iv(f, 2);
+            if (Iv(f, 6) != round || i < 0 || i >= (int)bottles.size() || !bottles[i].alive || finished) return;
+            spawnBreak(i, v3(F(f, 3), F(f, 4), F(f, 5)));
+            sc[1] += points(i); hi[1]++;
+            checkDuelEnd();
+            stateDirty = true;
+        } else if (t == 'T' && !isHost && f.size() >= 10) {
+            int r = Iv(f, 2);
+            bool st = Iv(f, 3) != 0, fin = Iv(f, 4) != 0;
+            const std::string& alive = f[5];
+            if (r != round) {  // nouvelle manche
+                round = r;
+                resetGame();
+                startT = now;
+            }
+            if (st && !started) { started = true; menuOpen = false; everPlayed = true; if (startT == 0) startT = now; }
+            started = st;
+            for (size_t i = 0; i < bottles.size() && i < alive.size(); i++)
+                if (alive[i] == '0' && bottles[i].alive) spawnBreak((int)i, v3(0, 0, -1));
+            sc[0] = Iv(f, 6); sc[1] = Iv(f, 7); hi[0] = Iv(f, 8); hi[1] = Iv(f, 9);
+            if (fin && !finished) { finished = true; endT = now; audio.play(audio.win, 1, 0); }
+            hudDirty = true;
+        } else if (t == 'R' && isHost) {
+            startRound();
+        } else if (t == 'Q') {
+            peerKnown = false; pPoseKnown = false;
+            if (!isHost) started = false;
+            hudDirty = true;
+        }
+    }
+
+    void netUpdate(float dt) {
+        if (!multi) return;
+        std::string m;
+        while (net.recv(m)) handle(m);
+        if (peerKnown && now - peerLast > 8) { peerKnown = false; pPoseKnown = false; hudDirty = true; }
+        if (now - lastHello > (peerKnown ? 3.0 : 1.0)) {
+            net.send("H|" + myId + "|" + myName + "|" + (isHost ? "h" : "g") + "|" + std::to_string(round));
+            lastHello = now;
+        }
+        if (now - lastPose > 1.0 / 15 && net.state() == 2) {
+            Q hq = handValid[gunHand] ? handQ[gunHand] : Q();
+            V3 gp = handValid[gunHand] ? handP[gunHand] : v3(0, 0, 0);
+            Q headQ;  // reconstruite depuis les axes de la tête
+            {
+                V3 r = headR, u = headU, b = cross(r, u);
+                float tr = r.x + u.y + b.z;
+                if (tr > 0) { float s2 = std::sqrt(tr + 1) * 2; headQ.w = .25f * s2; headQ.x = (u.z - b.y) / s2; headQ.y = (b.x - r.z) / s2; headQ.z = (r.y - u.x) / s2; }
+                else if (r.x > u.y && r.x > b.z) { float s2 = std::sqrt(1 + r.x - u.y - b.z) * 2; headQ.w = (u.z - b.y) / s2; headQ.x = .25f * s2; headQ.y = (u.x + r.y) / s2; headQ.z = (b.x + r.z) / s2; }
+                else if (u.y > b.z) { float s2 = std::sqrt(1 + u.y - r.x - b.z) * 2; headQ.w = (b.x - r.z) / s2; headQ.x = (u.x + r.y) / s2; headQ.y = .25f * s2; headQ.z = (b.y + u.z) / s2; }
+                else { float s2 = std::sqrt(1 + b.z - r.x - u.y) * 2; headQ.w = (r.y - u.x) / s2; headQ.x = (b.x + r.z) / s2; headQ.y = (b.y + u.z) / s2; headQ.z = .25f * s2; }
+            }
+            char buf[300];
+            snprintf(buf, sizeof buf, "P|%s|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%d|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f", myId.c_str(),
+                     headP.x, headP.y, headP.z, headQ.x, headQ.y, headQ.z, headQ.w, handValid[gunHand] ? 1 : 0,
+                     gp.x, gp.y, gp.z, hq.x, hq.y, hq.z, hq.w);
+            net.send(buf);
+            lastPose = now;
+        }
+        if (isHost && (stateDirty || now - lastState > 1.0)) sendState();
+        // avatar adouci
+        if (pPoseKnown) {
+            float k = std::min(1.f, dt * 15);
+            pHead = lerp(pHead, pHeadT, k); pGun = lerp(pGun, pGunT, k);
+            auto nl = [k](Q a, Q b) {
+                float d = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+                float s = d < 0 ? -1.f : 1.f;
+                Q r; r.x = a.x + (b.x * s - a.x) * k; r.y = a.y + (b.y * s - a.y) * k; r.z = a.z + (b.z * s - a.z) * k; r.w = a.w + (b.w * s - a.w) * k;
+                float l = std::sqrt(r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w);
+                if (l < 1e-6f) return b;
+                r.x /= l; r.y /= l; r.z /= l; r.w /= l;
+                return r;
+            };
+            pHeadQ = nl(pHeadQ, pHeadQT); pGunQ = nl(pGunQ, pGunQT);
+        }
+        peerFlashT -= dt;
+    }
+
+    // -------------------------------------------------------------
+    //  Menu
+    // -------------------------------------------------------------
+    M4 uiM() const { return T(worldOff.x, 1.55f, -1.55f); }
+    void addBtn(float x, float y, float w, float h, const std::string& l, int id, bool on = true) { btns.push_back({x, y, w, h, l, id, on}); }
+    void layoutUI() {
+        btns.clear();
+        if (screen == SCR_MAIN) {
+            addBtn(-.55f, .1f, .5f, .09f, "NOM AU HASARD", B_RANDOM);
+            addBtn(.05f, .1f, .5f, .09f, "CHANGER LE NOM", B_EDIT);
+            if (multi) {
+                addBtn(-.45f, -.08f, .9f, .1f, "REPRENDRE", B_RESUME, started);
+                addBtn(-.45f, -.22f, .9f, .1f, "QUITTER LE DUEL", B_QUIT);
+            } else {
+                addBtn(-.45f, -.06f, .9f, .1f, "JOUER SEUL", B_SOLO);
+                addBtn(-.45f, -.19f, .9f, .1f, "CR^ER UN DUEL", B_CREATE);
+                addBtn(-.45f, -.32f, .9f, .1f, "REJOINDRE UN DUEL", B_JOIN);
+                if (everPlayed) addBtn(-.45f, -.45f, .9f, .08f, "REPRENDRE", B_RESUME);
+            }
+        } else if (screen == SCR_WAIT) {
+            if (isHost) addBtn(-.45f, -.3f, .9f, .1f, "COMMENCER", B_START, peerKnown);
+            addBtn(-.45f, -.44f, .9f, .08f, "ANNULER", B_CANCEL);
+        } else if (screen == SCR_KEYPAD) {
+            const char* k[12] = {"1", "2", "3", "4", "5", "6", "7", "8", "9", "EFFACER", "0", "OK"};
+            for (int i = 0; i < 12; i++) {
+                float x = -.36f + (i % 3) * .25f, y = .1f - (i / 3) * .14f;
+                int id = i == 9 ? B_DEL : (i == 11 ? B_OK : B_DIGIT + (i == 10 ? 0 : i + 1));
+                addBtn(x, y, .22f, .12f, k[i], id, i != 11 || codeEntry.size() == 6);
+            }
+            addBtn(-.45f, -.46f, .9f, .07f, "RETOUR", B_BACK);
+        } else {
+            for (int i = 0; i < 26; i++) {
+                float x = -.6f + (i % 7) * .172f, y = .2f - (i / 7) * .12f;
+                addBtn(x, y, .15f, .1f, std::string(1, (char)('A' + i)), B_LETTER + i);
+            }
+            addBtn(-.6f + 5 * .172f, .2f - 3 * .12f, .322f, .1f, "ESPACE", B_SPACE);
+            addBtn(-.6f, -.32f, .55f, .1f, "EFFACER", B_DEL);
+            addBtn(.05f, -.32f, .55f, .1f, "OK", B_OK, !nameEntry.empty());
+            addBtn(-.45f, -.46f, .9f, .07f, "RETOUR", B_BACK);
+        }
+    }
+    void buildUI(MB& u) {
+        layoutUI();
+        M4 M = uiM();
+        C4 gold = hexc(0xffd27a), cream = hexc(0xf3e3c7);
+        addRect(u, M * T(0, 0, -.01f), -.68f, -.53f, 1.36f, 1.06f, hexc(0x24150a));
+        addRect(u, M * T(0, 0, -.005f), -.65f, -.5f, 1.3f, 1.0f, hexc(0x4c3018));
+        auto txt = [&](const std::string& s, float px, C4 c, float y, int al = 1, float x = 0) { addText(u, M, s.c_str(), px, c, al, x, y); };
+        const char* st[4] = {"", "CONNEXION AU SERVEUR...", "CONNECT^", "PAS DE CONNEXION INTERNET"};
+        if (screen == SCR_MAIN) {
+            txt("STAND DE TIR", .016f, gold, .4f);
+            txt("NOM : " + myName, .011f, cream, .25f);
+            if (!menuMsg.empty()) txt(menuMsg, .0075f, hexc(0xff9a7a), -.47f);
+        } else if (screen == SCR_WAIT) {
+            txt(isHost ? "TON DUEL" : "REJOINDRE UN DUEL", .014f, gold, .4f);
+            txt("CODE", .009f, cream, .27f);
+            std::string c = code.size() == 6 ? code.substr(0, 3) + " " + code.substr(3) : code;
+            txt(c, .025f, c4(1, 1, 1), .15f);
+            int ns = net.state();
+            std::string s1, s2;
+            if (ns != 2) s1 = st[ns];
+            else if (!peerKnown) s1 = isHost ? "DONNE CE CODE A TON AMI" : "RECHERCHE DE LA PARTIE...";
+            else s1 = (isHost ? "ADVERSAIRE : " : "PARTIE DE ") + peerName;
+            if (ns == 2 && !peerKnown && isHost) s2 = "EN ATTENTE DE L'AUTRE JOUEUR...";
+            if (ns == 2 && peerKnown && !isHost) s2 = "EN ATTENTE DU LANCEMENT...";
+            txt(s1, .0095f, cream, 0);
+            txt(s2, .008f, cream, -.12f);
+        } else if (screen == SCR_KEYPAD) {
+            txt("CODE DU DUEL", .012f, gold, .4f);
+            std::string d;
+            for (int i = 0; i < 6; i++) d += i < (int)codeEntry.size() ? codeEntry[i] : '-';
+            txt(d, .022f, c4(1, 1, 1), .27f);
+        } else {
+            txt("TON NOM", .012f, gold, .42f);
+            txt(nameEntry + (nameEntry.size() < 14 ? "-" : ""), .015f, c4(1, 1, 1), .32f);
+        }
+        for (const Btn& b : btns) {
+            C4 bg = !b.on ? hexc(0x3a2412) : (hover == b.id ? hexc(0xe2b043) : hexc(0x7a4a26));
+            C4 fg = !b.on ? hexc(0x6e5a48) : (hover == b.id ? hexc(0x2a1608) : cream);
+            addRect(u, M, b.x, b.y - b.h / 2, b.w, b.h, bg);
+            float px = std::min(.0105f, b.h * .1f);
+            if (textWidth(b.label.c_str(), px) > b.w * .9f) px = b.w * .9f / (b.label.size() * 6);
+            addText(u, M * T(0, 0, .002f), b.label.c_str(), px, fg, 1, b.x + b.w / 2, b.y);
+        }
+    }
+    // Rayon de visée -> bouton survolé ; renvoie la distance au panneau
+    float uiRay(int& id) {
+        id = 0;
+        if (!handValid[gunHand]) return -1;
+        V3 o = muzzle(), d = aimDir();
+        M4 M = uiM();
+        float pz = M.m[14];
+        if (d.z > -1e-4f) return -1;
+        float t = (pz - o.z) / d.z;
+        if (t <= 0) return -1;
+        V3 p = o + d * t;
+        float lx = p.x - M.m[12], ly = p.y - M.m[13];
+        if (std::fabs(lx) > .68f || std::fabs(ly) > .53f) return -1;
+        layoutUI();
+        for (const Btn& b : btns)
+            if (b.on && lx >= b.x && lx <= b.x + b.w && ly >= b.y - b.h / 2 && ly <= b.y + b.h / 2) id = b.id;
+        return t;
+    }
+    void click(int id) {
+        if (!id) return;
+        audio.play(audio.clickHigh, 1, 0);
+        haptic(.25f, 15);
+        menuMsg.clear();
+        if (screen == SCR_MAIN) {
+            if (id == B_RANDOM) { myName = randomName(); saveName(); }
+            else if (id == B_EDIT) { nameEntry = myName; screen = SCR_KEYBOARD; }
+            else if (id == B_SOLO) { resetGame(); menuOpen = false; everPlayed = true; }
+            else if (id == B_CREATE) {
+                char c[8];
+                snprintf(c, sizeof c, "%06u", 100000u + (unsigned)(nrng() % 900000u));
+                startNet(true, c);
+                screen = SCR_WAIT;
+            } else if (id == B_JOIN) { codeEntry.clear(); screen = SCR_KEYPAD; }
+            else if (id == B_RESUME) menuOpen = false;
+            else if (id == B_QUIT) { leaveNet(); }
+        } else if (screen == SCR_WAIT) {
+            if (id == B_START && isHost && peerKnown) { startRound(); screen = SCR_MAIN; }
+            else if (id == B_CANCEL) { leaveNet(); screen = SCR_MAIN; }
+        } else if (screen == SCR_KEYPAD) {
+            if (id >= B_DIGIT && id < B_DIGIT + 10) { if (codeEntry.size() < 6) codeEntry += (char)('0' + id - B_DIGIT); }
+            else if (id == B_DEL) { if (!codeEntry.empty()) codeEntry.pop_back(); }
+            else if (id == B_OK && codeEntry.size() == 6) { startNet(false, codeEntry); screen = SCR_WAIT; }
+            else if (id == B_BACK) screen = SCR_MAIN;
+        } else {
+            if (id >= B_LETTER && id < B_LETTER + 26) { if (nameEntry.size() < 14) nameEntry += (char)('A' + id - B_LETTER); }
+            else if (id == B_SPACE) { if (!nameEntry.empty() && nameEntry.size() < 14 && nameEntry.back() != ' ') nameEntry += ' '; }
+            else if (id == B_DEL) { if (!nameEntry.empty()) nameEntry.pop_back(); }
+            else if (id == B_OK) {
+                while (!nameEntry.empty() && nameEntry.back() == ' ') nameEntry.pop_back();
+                if (!nameEntry.empty()) { myName = nameEntry; saveName(); }
+                screen = SCR_MAIN;
+            } else if (id == B_BACK) screen = SCR_MAIN;
+        }
+        if (multi) lastHello = -10;  // renvoie le nom tout de suite
+        hudDirty = true;
+    }
+    void toggleMenu() {
+        if (menuOpen) {
+            // on ne ferme que si une partie peut reprendre
+            if (screen == SCR_MAIN && (!multi || started) && everPlayed) menuOpen = false;
+            else if (screen == SCR_KEYPAD || screen == SCR_KEYBOARD) screen = SCR_MAIN;
+        } else {
+            menuOpen = true;
+            screen = SCR_MAIN;
+        }
+        audio.play(audio.clickHigh, 1, 0);
+    }
 
     // -------------------------------------------------------------
     //  Entrées (appelé à chaque image avec l'état des manettes)
     // -------------------------------------------------------------
-    void input(int h, float trig, float sqz, bool btn) {
+    void input(int h, float trig, float sqz, bool btn, bool menuBtn) {
         if (trig > .6f && prevTrig[h] <= .6f) {
-            if (h != gunHand && handValid[h]) { gunHand = h; audio.play(audio.click, 1, panOf(handP[h])); }
+            if (menuOpen) {
+                if (handValid[h]) gunHand = h;
+                int id;
+                uiRay(id);
+                click(id);
+            } else if (h != gunHand && handValid[h]) { gunHand = h; audio.play(audio.click, 1, panOf(handP[h])); }
             else fire();
         }
-        if (h == gunHand && sqz > .6f && prevSqz[h] <= .6f) reload();
+        if (!menuOpen && h == gunHand && sqz > .6f && prevSqz[h] <= .6f) reload();
         if (h == gunHand && btn && !prevBtn[h]) { laserOn = !laserOn; audio.play(audio.clickHigh, 1, 0); }
-        prevTrig[h] = trig; prevSqz[h] = sqz; prevBtn[h] = btn;
+        if (menuBtn && !prevMenu[h]) toggleMenu();
+        prevTrig[h] = trig; prevSqz[h] = sqz; prevBtn[h] = btn; prevMenu[h] = menuBtn;
     }
 
     void update(float dt) {
         now += dt;
-        if (handValid[gunHand] && aimDir().y < -.82f && ammo < MAG && !reloading) reload();
+        if (!menuOpen && handValid[gunHand] && aimDir().y < -.82f && ammo < MAG && !reloading) reload();
         recoil = std::max(0.f, recoil - dt * 7);
         if (reloading) {
             reloadT -= dt;
             if (reloadT <= 0) { reloading = false; ammo = MAG; hudDirty = true; }
         }
         drumAng += (drumTarget - drumAng) * std::min(1.f, dt * 25);
-        flashT -= dt; tracerT -= dt;
+        flashT -= dt;
+        for (size_t i = 0; i < tracers.size();) { tracers[i].t -= dt; if (tracers[i].t <= 0) { tracers[i] = tracers.back(); tracers.pop_back(); } else i++; }
+        netUpdate(dt);
+        if (menuOpen) { int id; uiRay(id); hover = id; }
         // éclats
         for (size_t i = 0; i < shardList.size();) {
             Shard& s = shardList[i];
@@ -701,22 +1155,35 @@ struct Game {
             bb(p.add ? add : soft, p.p, p.s0 * (1 + k * 3), c);
         }
         if (flashT > 0 && handValid[gunHand]) bb(add, xform(gunPose(), v3(0, .015f, -.23f)), .04f, c4(1, .75f, .4f, 1));
+        if (peerFlashT > 0 && pPoseKnown && pGunValid) bb(add, xform(poseM(pGun, pGunQ), v3(0, .015f, -.23f)), .04f, c4(1, .75f, .4f, 1));
         laserHit = false;
-        if (laserOn && handValid[gunHand]) {
+        float uiT = -1;
+        if (menuOpen) { int id; uiT = uiRay(id); }
+        if ((laserOn || menuOpen) && handValid[gunHand]) {
             float t; int idx;
             V3 o = muzzle(), d = aimDir();
             int kind = cast(o, d, 80, t, idx);
+            if (uiT > 0 && uiT < t) { t = uiT; kind = 1; }
             laserEnd = o + d * t;
             laserHit = kind != 0;
             ln.vert(o, v3(0, 0, 0), c4(1, .08f, .03f, .45f));
             ln.vert(laserEnd, v3(0, 0, 0), c4(1, .08f, .03f, .45f));
             if (laserHit) bb(add, laserEnd - d * .01f, .012f + t * .004f, c4(1, .15f, .08f, 1));
         }
-        if (tracerT > 0) {
-            float a = tracerT / .06f * .9f;
-            ln.vert(tracerA, v3(0, 0, 0), c4(1, .85f, .55f, a));
-            ln.vert(tracerB, v3(0, 0, 0), c4(1, .85f, .55f, a));
+        for (const Tracer& tr : tracers) {
+            float a = tr.t / .06f * .9f;
+            ln.vert(tr.a, v3(0, 0, 0), c4(1, .85f, .55f, a));
+            ln.vert(tr.b, v3(0, 0, 0), c4(1, .85f, .55f, a));
         }
+        // nom au-dessus de l'autre joueur
+        if (multi && peerKnown && pPoseKnown) {
+            V3 back = cross(headR, headU);
+            M4 M = basisM(headR, headU, back, pHead + v3(0, .3f, 0));
+            addText(pp, M, peerName.c_str(), .009f, hexc(0xffd27a), 1, 0, 0);
+        }
+        MB um;
+        if (menuOpen) buildUI(um);
+        ui.upload(um, true);
         for (const Popup& p : popups) {
             float k = p.life / 1.4f;
             C4 c = hexc(0xffd27a, 1 - std::max(0.f, (k - .5f) * 2));
@@ -756,7 +1223,7 @@ struct Game {
 
         // décor
         glUniform1i(prog.uMode, 0); glUniform1f(prog.uSpec, .08f); setM(I4()); world.draw();
-        glUniform1i(prog.uMode, 2); hud.draw();
+        glUniform1i(prog.uMode, 2); hud.draw(); ui.draw();
 
         // revolver et main libre
         glUniform1i(prog.uMode, 0);
@@ -767,6 +1234,17 @@ struct Game {
         }
         int other = 1 - gunHand;
         if (handValid[other]) { glUniform1f(prog.uSpec, .2f); setM(poseM(handP[other], handQ[other])); ball.draw(); }
+        // l'autre joueur : chapeau, tête, buste et revolver
+        if (multi && peerKnown && pPoseKnown) {
+            glUniform1f(prog.uSpec, .15f);
+            setM(poseM(pHead, pHeadQ)); avHead.draw();
+            V3 fw = qrot(pHeadQ, v3(0, 0, -1));
+            float yaw = std::atan2(-fw.x, -fw.z);
+            setTint(isHost ? hexc(0xb03a2e) : hexc(0x2e5fa8));
+            setM(T(pHead + v3(0, -.42f, 0)) * RY(yaw)); avBody.draw();
+            setTint(c4(1, 1, 1));
+            if (pGunValid) { glUniform1f(prog.uSpec, .9f); setM(poseM(pGun, pGunQ)); gun.draw(); setM(poseM(pGun, pGunQ) * T(0, .012f, -.012f)); drum.draw(); }
+        }
 
         // transparents : verre (du plus loin au plus proche)
         glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); glDepthMask(GL_FALSE);
@@ -827,7 +1305,7 @@ struct App {
     EGLSurface surf = EGL_NO_SURFACE;
     SwapEye eyes[2];
     XrActionSet actSet = XR_NULL_HANDLE;
-    XrAction aPose = XR_NULL_HANDLE, aTrig = XR_NULL_HANDLE, aSqz = XR_NULL_HANDLE, aBtn = XR_NULL_HANDLE, aHap = XR_NULL_HANDLE;
+    XrAction aPose = XR_NULL_HANDLE, aTrig = XR_NULL_HANDLE, aSqz = XR_NULL_HANDLE, aBtn = XR_NULL_HANDLE, aMenu = XR_NULL_HANDLE, aHap = XR_NULL_HANDLE;
     XrPath hands[2] = {XR_NULL_PATH, XR_NULL_PATH};
     XrSpace handSpace[2] = {XR_NULL_HANDLE, XR_NULL_HANDLE};
     float floorOff = 1.6f;
@@ -974,6 +1452,7 @@ struct App {
         mk(aTrig, XR_ACTION_TYPE_FLOAT_INPUT, "gachette", "Gachette");
         mk(aSqz, XR_ACTION_TYPE_FLOAT_INPUT, "poignee", "Poignee");
         mk(aBtn, XR_ACTION_TYPE_BOOLEAN_INPUT, "laser", "Laser");
+        mk(aMenu, XR_ACTION_TYPE_BOOLEAN_INPUT, "menu", "Menu");
         mk(aHap, XR_ACTION_TYPE_VIBRATION_OUTPUT, "vibration", "Vibration");
 
         std::vector<XrActionSuggestedBinding> b = {
@@ -981,6 +1460,7 @@ struct App {
             {aTrig, path("/user/hand/left/input/trigger/value")}, {aTrig, path("/user/hand/right/input/trigger/value")},
             {aSqz, path("/user/hand/left/input/squeeze/value")}, {aSqz, path("/user/hand/right/input/squeeze/value")},
             {aBtn, path("/user/hand/left/input/x/click")}, {aBtn, path("/user/hand/right/input/a/click")},
+            {aMenu, path("/user/hand/left/input/y/click")}, {aMenu, path("/user/hand/right/input/b/click")},
             {aHap, path("/user/hand/left/output/haptic")}, {aHap, path("/user/hand/right/output/haptic")},
         };
         XrInteractionProfileSuggestedBinding sb{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
@@ -1054,7 +1534,7 @@ struct App {
                 (loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) &&
                 (loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT)) {
                 game.handValid[h] = true;
-                game.handP[h] = v3(loc.pose.position.x, loc.pose.position.y + floorOff, loc.pose.position.z);
+                game.handP[h] = v3(loc.pose.position.x + game.worldOff.x, loc.pose.position.y + floorOff, loc.pose.position.z);
                 Q q; q.x = loc.pose.orientation.x; q.y = loc.pose.orientation.y; q.z = loc.pose.orientation.z; q.w = loc.pose.orientation.w;
                 game.handQ[h] = q;
             }
@@ -1062,11 +1542,13 @@ struct App {
             XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
             gi.subactionPath = hands[h];
             XrActionStateFloat tf{XR_TYPE_ACTION_STATE_FLOAT}, sf{XR_TYPE_ACTION_STATE_FLOAT};
-            XrActionStateBoolean bs{XR_TYPE_ACTION_STATE_BOOLEAN};
+            XrActionStateBoolean bs{XR_TYPE_ACTION_STATE_BOOLEAN}, ms{XR_TYPE_ACTION_STATE_BOOLEAN};
             gi.action = aTrig; xrGetActionStateFloat(session, &gi, &tf);
             gi.action = aSqz; xrGetActionStateFloat(session, &gi, &sf);
             gi.action = aBtn; xrGetActionStateBoolean(session, &gi, &bs);
-            game.input(h, tf.isActive ? tf.currentState : 0.f, sf.isActive ? sf.currentState : 0.f, bs.isActive && bs.currentState);
+            gi.action = aMenu; xrGetActionStateBoolean(session, &gi, &ms);
+            game.input(h, tf.isActive ? tf.currentState : 0.f, sf.isActive ? sf.currentState : 0.f, bs.isActive && bs.currentState,
+                       ms.isActive && ms.currentState);
         }
     }
 
@@ -1128,7 +1610,7 @@ struct App {
             const XrPosef& p0 = views[0].pose;
             const XrPosef& p1 = views[1].pose;
             Q hq; hq.x = p0.orientation.x; hq.y = p0.orientation.y; hq.z = p0.orientation.z; hq.w = p0.orientation.w;
-            game.headP = v3((p0.position.x + p1.position.x) / 2, (p0.position.y + p1.position.y) / 2 + floorOff, (p0.position.z + p1.position.z) / 2);
+            game.headP = v3((p0.position.x + p1.position.x) / 2 + game.worldOff.x, (p0.position.y + p1.position.y) / 2 + floorOff, (p0.position.z + p1.position.z) / 2);
             game.headR = qrot(hq, v3(1, 0, 0));
             game.headU = qrot(hq, v3(0, 1, 0));
         }
@@ -1150,7 +1632,7 @@ struct App {
                 glViewport(0, 0, E.w, E.h);
                 const XrPosef& vp = views[e].pose;
                 Q q; q.x = vp.orientation.x; q.y = vp.orientation.y; q.z = vp.orientation.z; q.w = vp.orientation.w;
-                V3 eye = v3(vp.position.x, vp.position.y + floorOff, vp.position.z);
+                V3 eye = v3(vp.position.x + game.worldOff.x, vp.position.y + floorOff, vp.position.z);
                 M4 view = invRigid(poseM(eye, q));
                 const XrFovf& f = views[e].fov;
                 M4 proj = projFov(f.angleLeft, f.angleRight, f.angleUp, f.angleDown, .05f, 800.f);
@@ -1184,6 +1666,7 @@ struct App {
     }
 
     void shutdown() {
+        game.leaveNet();
         game.audio.stop();
         for (SwapEye& E : eyes) if (E.sc != XR_NULL_HANDLE) xrDestroySwapchain(E.sc);
         if (session != XR_NULL_HANDLE) xrDestroySession(session);
@@ -1208,7 +1691,9 @@ void android_main(android_app* a) {
     s->app = a;
     a->userData = s;
     a->onAppCmd = onCmd;
-    s->game.savePath = std::string(a->activity->internalDataPath ? a->activity->internalDataPath : ".") + "/record.txt";
+    std::string dir = a->activity->internalDataPath ? a->activity->internalDataPath : ".";
+    s->game.savePath = dir + "/record.txt";
+    s->game.namePath = dir + "/nom.txt";
 
     bool ok = s->initXR() && s->initEGL() && s->initSession();
     if (ok) {
