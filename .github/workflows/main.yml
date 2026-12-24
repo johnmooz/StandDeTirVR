@@ -4,6 +4,9 @@ on:
   push:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -33,3 +36,15 @@ jobs:
         with:
           name: StandDeTirVR-apk
           path: StandDeTirVR.apk
+
+      - name: Publier l'APK dans « Releases » (téléchargement direct)
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: derniere-version
+          name: Stand de tir VR — dernière version
+          body: |
+            APK à installer sur le Meta Quest (Meta Quest Developer Hub ou SideQuest).
+            Construit automatiquement à partir du commit ${{ github.sha }}.
+          files: StandDeTirVR.apk
+          make_latest: true

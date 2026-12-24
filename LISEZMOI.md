@@ -52,8 +52,9 @@ Quand toutes les bouteilles sont cassées, le tableau annonce le gagnant. Tirer 
 4. Dézippe `StandDeTirVR.zip` sur ton PC, ouvre le dossier `StandDeTirVR`, sélectionne **tout son contenu** (y compris le dossier `.github`) et fais-le glisser dans la page. Clique **Commit changes**.
    - Le dossier `.github` est caché sous Windows/Mac. S'il n'apparaît pas dans la liste après l'envoi, voir l'encadré plus bas.
 5. Va dans l'onglet **Actions**. Une construction « Construire l'APK pour le Quest » démarre toute seule (environ 5 minutes).
-6. Quand elle a une coche verte ✅, clique dessus, puis en bas dans **Artifacts** télécharge **StandDeTirVR-apk**.
-   Dézippe-le : tu obtiens **StandDeTirVR.apk**.
+6. Quand elle a une coche verte ✅, va sur la page principale du dépôt : à droite, dans **Releases**,
+   clique sur **Stand de tir VR — dernière version** et télécharge directement **StandDeTirVR.apk**.
+   (L'APK est aussi dans l'onglet Actions → la construction → **Artifacts**, en zip.)
 
 > **Si le dossier `.github` n'a pas été envoyé** : dans ton dépôt, clique **Add file → Create new file**,
 > tape comme nom `.github/workflows/build.yml`, colle le contenu du fichier `workflow-github.yml` (fourni à la racine du projet), puis **Commit changes**.
